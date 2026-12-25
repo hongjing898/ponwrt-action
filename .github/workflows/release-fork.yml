@@ -316,29 +316,6 @@ jobs:
           PY
           grep -F "openwrt-pon-drivers.git^$PON_DRIVERS_REVISION" ponwrt/feeds.conf.default
 
-      - name: Pin openwrt-pon-userspace feed revision (PR #21 ME332)
-        run: |
-          set -euo pipefail
-          python3 - ponwrt/feeds.conf.default <<'PY'
-          import re
-          import sys
-
-          path = sys.argv[1]
-          rev = "79e78eec2d66cc1d0ad6d7335ce7c7c7c0ed8cf4"
-          with open(path, encoding="utf-8") as fh:
-              text = fh.read()
-          pattern = re.compile(
-              r"^(src-git\s+pon_userspace\s+https://github\.com/pbs05/openwrt-pon-userspace\.git)(?:[;^]\S+)?$",
-              re.MULTILINE,
-          )
-          new_text, count = pattern.subn(rf"\1^{rev}", text)
-          if count != 1:
-              raise SystemExit(f"Expected 1 pon_userspace entry in {path}, matched {count}")
-          with open(path, "w", encoding="utf-8", newline="\n") as fh:
-              fh.write(new_text)
-          PY
-          grep -F "openwrt-pon-userspace.git^79e78eec2d66cc1d0ad6d7335ce7c7c7c0ed8cf4" ponwrt/feeds.conf.default
-
       - name: Add Vantage theme feed
         working-directory: ponwrt
         run: |
