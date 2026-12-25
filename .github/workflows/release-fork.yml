@@ -1,4 +1,322 @@
-- name: Pin openwrt-pon-userspace feed revision (PR #21 ME332)
+name: Release PonWrt Fork
+run-name: Release PonWrt ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+        type: string
+      prerelease:
+        description: Mark as prerelease
+        required: true
+        default: false
+        type: boolean
+      build_only:
+        description: Compile and verify both targets without creating a tag or release
+        default: false
+        type: boolean
+      ponwrt_ref:
+        description: Upstream pbs05/ponwrt branch, tag, or commit SHA
+        required: false
+        default: master
+        type: string
+      immortalwrt_ref:
+        description: 'ImmortalWrt userspace branch, tag or SHA (ponwrt = disable sync)'
+        required: false
+        default: master
+        type: string
+      pon_drivers_ref:
+        description: Upstream pbs05/openwrt-pon-drivers branch, tag, or commit SHA (empty = main)
+        required: false
+        default: ''
+        type: string
+      honk_tag:
+        description: 'Optional honk release tag (default: latest versioned release)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  versions:
+    name: Resolve upstream and package versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      pins: ${{ steps.resolve.outputs.result }}
+    steps:
+      - name: Pre-check tag/release and resolve upstream commits and releases
+        id: resolve
+        uses: actions/github-script@v8
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          PONWRT_REF: ${{ inputs.ponwrt_ref }}
+          IMMORTALWRT_REF: ${{ inputs.immortalwrt_ref }}
+          PON_DRIVERS_REF: ${{ inputs.pon_drivers_ref }}
+          HONK_TAG: ${{ inputs.honk_tag }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const releaseTag = (process.env.RELEASE_TAG || '').trim();
+            if (!releaseTag) {
+              throw new Error('Release tag input must not be empty');
+            }
+
+            // Fail fast before the multi-hour build matrix if the tag points to a
+            // different commit or if a GitHub Release with this tag already exists.
+            try {
+              const { data: existingRef } = await github.rest.git.getRef({
+                owner, repo, ref: `tags/${releaseTag}`
+              });
+              let obj = existingRef.object;
+              while (obj.type === 'tag') {
+                const { data: tagObj } = await github.rest.git.getTag({
+                  owner, repo, tag_sha: obj.sha
+                });
+                obj = tagObj.object;
+              }
+              if (obj.sha !== context.sha) {
+                throw new Error(
+                  `Tag ${releaseTag} already exists at ${obj.sha}, which does not match current commit ${context.sha}`
+                );
+              }
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+
+            try {
+              const { data: existingRelease } = await github.rest.repos.getReleaseByTag({
+                owner, repo, tag: releaseTag
+              });
+              throw new Error(
+                `GitHub Release for tag ${releaseTag} already exists (${existingRelease.html_url})`
+              );
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+
+            async function resolveCommit(repoOwner, repoName, ref) {
+              const { data } = await github.rest.repos.getCommit({
+                owner: repoOwner, repo: repoName, ref
+              });
+              return { ref, revision: data.sha };
+            }
+
+            async function resolveTagCommit(repoOwner, repoName, tagName) {
+              const { data: ref } = await github.rest.git.getRef({
+                owner: repoOwner, repo: repoName, ref: `tags/${tagName}`
+              });
+              let object = ref.object;
+              while (object.type === 'tag') {
+                const { data: tagObj } = await github.rest.git.getTag({
+                  owner: repoOwner, repo: repoName, tag_sha: object.sha
+                });
+                object = tagObj.object;
+              }
+              if (object.type !== 'commit') {
+                throw new Error(`Release tag ${tagName} in ${repoOwner}/${repoName} is not a commit`);
+              }
+              return { tag: tagName, revision: object.sha };
+            }
+
+            async function latest(repoOwner, repoName) {
+              const releases = await github.paginate(github.rest.repos.listReleases, {
+                owner: repoOwner, repo: repoName, per_page: 100
+              });
+              const release = releases
+                .filter((item) => !item.draft && /^v?\d+\.\d+\.\d+/.test(item.tag_name))
+                .sort((a, b) => new Date(b.published_at) - new Date(a.published_at))[0];
+              if (!release) throw new Error(`No versioned release for ${repoOwner}/${repoName}`);
+              return resolveTagCommit(repoOwner, repoName, release.tag_name);
+            }
+
+            async function resolveHonk(explicitTag) {
+              if (!explicitTag) {
+                return latest('daeuniverse', 'honk');
+              }
+              const { data: release } = await github.rest.repos.getReleaseByTag({
+                owner: 'daeuniverse', repo: 'honk', tag: explicitTag
+              });
+              return resolveTagCommit('daeuniverse', 'honk', release.tag_name);
+            }
+
+            const ponwrtRef = (process.env.PONWRT_REF || '').trim() || 'master';
+            const baseRef = (process.env.IMMORTALWRT_REF || '').trim() || 'master';
+            const ponDriversRef = (process.env.PON_DRIVERS_REF || '').trim() || 'main';
+            const explicitHonkTag = (process.env.HONK_TAG || '').trim();
+
+            const [ponwrt, immortalwrt, ponDrivers, honk, vantage, feed] = await Promise.all([
+              resolveCommit('pbs05', 'ponwrt', ponwrtRef),
+              baseRef === 'ponwrt' ? null : resolveCommit('immortalwrt', 'immortalwrt', baseRef),
+              resolveCommit('pbs05', 'openwrt-pon-drivers', ponDriversRef),
+              resolveHonk(explicitHonkTag),
+              latest('anothaDev', 'luci-theme-vantage'),
+              resolveCommit('daeuniverse', 'openwrt-packages', 'main')
+            ]);
+
+            honk.version = honk.tag.replace(/^v/, '')
+              .replace(/-alpha\./, '_alpha')
+              .replace(/-beta\./, '_beta')
+              .replace(/-rc\./, '_rc');
+
+            const pins = {
+              resolved_at: new Date().toISOString(),
+              ponwrt,
+              immortalwrt,
+              pon_drivers: ponDrivers,
+              honk,
+              vantage,
+              feed: { revision: feed.revision }
+            };
+
+            core.info(JSON.stringify(pins, null, 2));
+            await core.summary.addHeading('Source versions for this build').addTable([
+              ['Source', 'Ref / Version', 'Commit'],
+              ['pbs05/ponwrt', ponwrt.ref, ponwrt.revision],
+              ['ImmortalWrt userspace', baseRef, immortalwrt?.revision ?? 'disabled'],
+              ['pbs05/openwrt-pon-drivers', ponDrivers.ref, ponDrivers.revision],
+              ['honk', honk.tag, honk.revision],
+              ['Vantage', vantage.tag, vantage.revision],
+              ['daeuniverse feed', 'main', pins.feed.revision]
+            ]).write();
+            return pins;
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: versions
+    env:
+      PONWRT_REVISION: ${{ fromJSON(needs.versions.outputs.pins).ponwrt.revision }}
+      IMMORTALWRT_REVISION: ${{ fromJSON(needs.versions.outputs.pins).immortalwrt.revision || '' }}
+      PON_DRIVERS_REVISION: ${{ fromJSON(needs.versions.outputs.pins).pon_drivers.revision }}
+      HONK_GIT_TAG: ${{ fromJSON(needs.versions.outputs.pins).honk.tag }}
+      HONK_VERSION: ${{ fromJSON(needs.versions.outputs.pins).honk.version }}
+      HONK_REVISION: ${{ fromJSON(needs.versions.outputs.pins).honk.revision }}
+      HONK_FEED_REVISION: ${{ fromJSON(needs.versions.outputs.pins).feed.revision }}
+      VANTAGE_REVISION: ${{ fromJSON(needs.versions.outputs.pins).vantage.revision }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - an7581
+          - an7583
+
+    steps:
+      - name: Checkout assembly repository
+        uses: actions/checkout@v6
+
+      - name: Free build space and install dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          # Free ~25 GB of unused preinstalled SDKs in parallel while apt installs build dependencies.
+          sudo rm -rf /usr/share/dotnet &
+          pid_dotnet=$!
+          sudo rm -rf /usr/local/lib/android &
+          pid_android=$!
+          sudo rm -rf /opt/ghc &
+          pid_ghc=$!
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libbpf-dev libclang-dev libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev lld llvm ninja-build \
+            p7zip-full patch pkgconf python3 python3-docutils python3-pip \
+            python3-ply python3-pyelftools re2c rsync \
+            squashfs-tools swig texinfo unzip wget \
+            xxd zlib1g-dev zstd
+
+          wait "$pid_dotnet" "$pid_android" "$pid_ghc"
+          sudo apt-get clean
+
+      - name: Clone upstream pbs05/ponwrt at pinned commit
+        run: |
+          set -euo pipefail
+          git init ponwrt
+          git -C ponwrt remote add origin https://github.com/pbs05/ponwrt.git
+          # Full history is required so COMMITCOUNT (base-files version) and scripts/getver.sh resolve accurately.
+          git -C ponwrt fetch origin "$PONWRT_REVISION"
+          git -C ponwrt checkout --detach FETCH_HEAD
+          test "$(git -C ponwrt rev-parse HEAD)" = "$PONWRT_REVISION"
+
+      - name: Sync ImmortalWrt userspace with PonWrt exclusions
+        id: userspace
+        if: env.IMMORTALWRT_REVISION != ''
+        working-directory: ponwrt
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/immortalwrt/immortalwrt.git "$IMMORTALWRT_REVISION"
+          test "$(git rev-parse FETCH_HEAD)" = "$IMMORTALWRT_REVISION"
+          python3 "$GITHUB_WORKSPACE/scripts/sync-base.py" sync "$IMMORTALWRT_REVISION"
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+
+      - name: Overlay assembly files and config
+        run: |
+          set -euo pipefail
+          mkdir -p ponwrt/files/etc/apk/keys
+          cp -a files/. ponwrt/files/
+          curl -fsSL --retry 3 -o ponwrt/files/etc/apk/keys/daeuniverse.pem \
+            https://openwrt.daeuniverse.org/public-key.pem
+          curl -fsSL --retry 3 -o ponwrt/files/etc/apk/keys/vantage-signing.pem \
+            https://anothadev.github.io/luci-theme-vantage/vantage-signing.pem
+          chmod 0644 ponwrt/files/etc/apk/keys/daeuniverse.pem ponwrt/files/etc/apk/keys/vantage-signing.pem
+          chmod 0644 ponwrt/files/etc/sysctl.d/99-ponwrt-perf.conf
+          chmod 0755 ponwrt/files/etc/uci-defaults/99-network-defaults ponwrt/files/etc/init.d/airoha-irq-affinity ponwrt/files/etc/init.d/ponwrt-net-tune
+          openssl pkey -pubin -in ponwrt/files/etc/apk/keys/daeuniverse.pem -noout
+          openssl pkey -pubin -in ponwrt/files/etc/apk/keys/vantage-signing.pem -noout
+          cp configs/ponwrt-fork.config ponwrt/configs/ponwrt-fork.config
+          test -x ponwrt/files/etc/uci-defaults/99-network-defaults
+          test -x ponwrt/files/etc/init.d/airoha-irq-affinity
+          test -x ponwrt/files/etc/init.d/ponwrt-net-tune
+          test -s ponwrt/files/etc/sysctl.d/99-ponwrt-perf.conf
+
+      - name: Cache downloads
+        uses: actions/cache@v6
+        with:
+          path: ponwrt/dl
+          key: ponwrt-dl-airoha-${{ steps.userspace.outputs.tree || 'stock' }}-${{ hashFiles('ponwrt/feeds.conf.default', 'ponwrt/configs/an7581.config', 'ponwrt/configs/an7583.config', 'ponwrt/configs/release.config', 'ponwrt/configs/ponwrt-fork.config') }}
+          restore-keys: |
+            ponwrt-dl-airoha-
+            ponwrt-dl-
+
+      - name: Pin openwrt-pon-drivers feed revision
+        run: |
+          set -euo pipefail
+          python3 - ponwrt/feeds.conf.default "$PON_DRIVERS_REVISION" <<'PY'
+          import re
+          import sys
+
+          path, rev = sys.argv[1], sys.argv[2]
+          with open(path, encoding="utf-8") as fh:
+              text = fh.read()
+          pattern = re.compile(
+              r"^(src-git\s+pon_drivers\s+https://github\.com/pbs05/openwrt-pon-drivers\.git)(?:[;^]\S+)?$",
+              re.MULTILINE,
+          )
+          new_text, count = pattern.subn(rf"\1^{rev}", text)
+          if count != 1:
+              raise SystemExit(f"Expected 1 pon_drivers entry in {path}, matched {count}")
+          with open(path, "w", encoding="utf-8", newline="\n") as fh:
+              fh.write(new_text)
+          PY
+          grep -F "openwrt-pon-drivers.git^$PON_DRIVERS_REVISION" ponwrt/feeds.conf.default
+
+      - name: Pin openwrt-pon-userspace feed revision (PR #21 ME332)
         run: |
           set -euo pipefail
           python3 - ponwrt/feeds.conf.default <<'PY'
@@ -20,3 +338,459 @@
               fh.write(new_text)
           PY
           grep -F "openwrt-pon-userspace.git^79e78eec2d66cc1d0ad6d7335ce7c7c7c0ed8cf4" ponwrt/feeds.conf.default
+
+      - name: Add Vantage theme feed
+        working-directory: ponwrt
+        run: |
+          printf 'src-git vantage https://github.com/anothaDev/luci-theme-vantage.git^%s\n' "$VANTAGE_REVISION" >> feeds.conf.default
+
+      - name: Install feeds
+        working-directory: ponwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Fix luci-app-upnp nftables counter regex
+        working-directory: ponwrt
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/patch-luci-upnp.py" package/feeds/luci/luci-app-upnp/root/usr/share/rpcd/ucode/luci.upnp
+
+      - name: Patch airoha-xpon with xgpon_stock_bwmap option
+        working-directory: ponwrt
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/patch-airoha-xpon.py" feeds/pon_drivers/airoha-xpon
+
+      - name: Install honk from official feed
+        working-directory: ponwrt
+        run: |
+          printf 'src-git daeuniverse https://github.com/daeuniverse/openwrt-packages.git^%s\n' "$HONK_FEED_REVISION" >> feeds.conf.default
+          ./scripts/feeds update daeuniverse
+          git clone --depth 1 --branch "$HONK_GIT_TAG" https://github.com/daeuniverse/honk.git feeds/daeuniverse/honk/src
+          test "$(git -C feeds/daeuniverse/honk/src rev-parse HEAD)" = "$HONK_REVISION"
+          ./scripts/feeds install -p daeuniverse vmlinux-btf-builtin honk luci-lib-daeuniverse luci-app-honk
+          test -L package/feeds/daeuniverse/honk
+          test ! -e package/honk
+
+      - name: Cache prebuilt honk-core binary
+        id: honk-bin-cache
+        uses: actions/cache@v6
+        with:
+          path: ponwrt/.honk-cache
+          key: ponwrt-honk-core-aarch64-${{ env.PONWRT_REVISION }}-${{ env.HONK_REVISION }}-${{ env.HONK_FEED_REVISION }}-${{ env.HONK_GIT_TAG }}
+
+      - name: Wire and verify honk-core binary cache
+        id: honk-bin-cache-check
+        working-directory: ponwrt
+        run: |
+          set -euo pipefail
+          patched="$(python3 - feeds/daeuniverse/honk/build.sh <<'PY'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+
+          anchor_entry = "# 1. Compiler wrappers\n"
+          anchor_cc = 'exec "${cc}" $(printf \'%s\' "${kept}" | tail -n +2)\n'
+          anchor_out = 'cp "${binary}" "${HONK_SRC}/honk-core"\n'
+
+          if anchor_entry not in text or anchor_out not in text:
+              print("false")
+              raise SystemExit(0)
+
+          entry_hook = (
+              'if [ -n "${HONK_CACHE_BIN:-}" ] && [ -s "${HONK_CACHE_BIN}" ]; then\n'
+              '  if grep -aq "${tag}" "${HONK_CACHE_BIN}" && grep -aq \'index.html\' "${HONK_CACHE_BIN}"; then\n'
+              '    echo "honk: reusing cached honk-core binary from ${HONK_CACHE_BIN}"\n'
+              '    cp "${HONK_CACHE_BIN}" "${HONK_SRC}/honk-core"\n'
+              '    exit 0\n'
+              '  fi\n'
+              '  echo "honk: cached binary ${HONK_CACHE_BIN} failed validation; rebuilding from source" >&2\n'
+              'fi\n\n'
+          )
+          text = text.replace(anchor_entry, entry_hook + anchor_entry, 1)
+
+          if anchor_cc in text:
+              cc_hook = (
+                  'if command -v ccache >/dev/null 2>&1; then\n'
+                  '  exec ccache "${cc}" $(printf \'%s\' "${kept}" | tail -n +2)\n'
+                  'fi\n'
+                  + anchor_cc
+              )
+              text = text.replace(anchor_cc, cc_hook, 1)
+
+          out_hook = (
+              anchor_out
+              + 'if [ -n "${HONK_CACHE_BIN:-}" ]; then\n'
+              + '  mkdir -p "$(dirname "${HONK_CACHE_BIN}")"\n'
+              + '  cp "${binary}" "${HONK_CACHE_BIN}.tmp"\n'
+              + '  mv -f "${HONK_CACHE_BIN}.tmp" "${HONK_CACHE_BIN}"\n'
+              + 'fi\n'
+          )
+          text = text.replace(anchor_out, out_hook, 1)
+          path.write_text(text, encoding="utf-8", newline="\n")
+          print("true")
+          PY
+          )"
+
+          reuse=false
+          bin=".honk-cache/honk-core"
+          if [ "$patched" = "true" ] && [ "${{ steps.honk-bin-cache.outputs.cache-hit }}" = "true" ] && [ -s "$bin" ]; then
+            interp="$(readelf -l "$bin" 2>/dev/null | sed -n 's/.*program interpreter: *\([^]]*\)\].*/\1/p' | head -n1 || true)"
+            unexpected="$(readelf -d "$bin" 2>/dev/null | grep NEEDED | grep -Ev 'libc\.so|libgcc_s\.so|libstdc\+\+\.so' || true)"
+            if grep -aq "$HONK_GIT_TAG" "$bin" \
+              && grep -aq 'index.html' "$bin" \
+              && case "$interp" in /lib/ld-musl-*) true ;; *) false ;; esac \
+              && [ -z "$unexpected" ]; then
+              reuse=true
+              echo "Verified cached honk-core binary ($HONK_GIT_TAG, $interp); skipping Rust toolchain install and Cargo rebuild."
+            else
+              echo "::warning::Cached honk-core binary failed verification; falling back to source build."
+              rm -f "$bin"
+            fi
+          elif [ "$patched" != "true" ]; then
+            echo "::warning::Upstream honk/build.sh layout changed; skipping honk-core binary cache hook."
+          fi
+          echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare honk Rust and eBPF toolchains
+        if: steps.honk-bin-cache-check.outputs.reuse != 'true'
+        working-directory: ponwrt
+        run: |
+          src="$GITHUB_WORKSPACE/ponwrt/feeds/daeuniverse/honk/src"
+          stable="$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["toolchain"]["channel"])' "$src/rust-toolchain.toml")"
+          nightly="$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["toolchain"]["channel"])' "$src/crates/honk-ebpf/rust-toolchain.toml")"
+          rustup toolchain install "$stable" --profile minimal --target aarch64-unknown-linux-musl
+          rustup toolchain install "$nightly" --profile minimal --component rust-src --component llvm-tools
+          linker_version="$(awk -F= '$1 == "BPF_LINKER_VERSION" {print $2}' "$src/.github/ci/pins.env")"
+          linker_sha256="$(awk -F= '$1 == "BPF_LINKER_SHA256" {print $2}' "$src/.github/ci/pins.env")"
+          test -n "$linker_version" && test -n "$linker_sha256"
+          archive="$RUNNER_TEMP/honk-bpf-linker.tar.zst"
+          curl -fL --retry 3 -o "$archive" "https://github.com/aya-rs/bpf-linker/releases/download/v${linker_version}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          printf '%s  %s\n' "$linker_sha256" "$archive" | sha256sum -c -
+          honk_cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$honk_cargo_home/bin"
+          tar --zstd -xf "$archive" -C "$honk_cargo_home/bin"
+          echo "$honk_cargo_home/bin" >> "$GITHUB_PATH"
+          "$honk_cargo_home/bin/bpf-linker" --version
+
+      - name: Load repository signing key
+        working-directory: ponwrt
+        env:
+          PONWRT_APK_PRIVATE_KEY: ${{ secrets.PONWRT_APK_PRIVATE_KEY }}
+        run: |
+          if [ -n "$PONWRT_APK_PRIVATE_KEY" ]; then
+            umask 077
+            printf '%s\n' "$PONWRT_APK_PRIVATE_KEY" > private-key.pem
+            openssl ec -in private-key.pem -pubout -out public-key.pem
+          else
+            echo "::warning::PONWRT_APK_PRIVATE_KEY is not set; OpenWrt will generate an ephemeral signing key for this build."
+          fi
+
+      - name: Configure ${{ matrix.target }}
+        working-directory: ponwrt
+        run: |
+          ./scripts/kconfig.pl + \
+            "configs/${{ matrix.target }}.config" \
+            configs/release.config > .config
+          ./scripts/kconfig.pl + .config configs/ponwrt-fork.config > .config.next
+          mv .config.next .config
+          make defconfig HONK_VERSION="${HONK_VERSION:-}" HONK_GIT_TAG="${HONK_GIT_TAG:-}"
+
+      - name: Check theme options early
+        working-directory: ponwrt
+        run: |
+          set -euo pipefail
+          grep -q '^CONFIG_PACKAGE_luci-app-vantage=y$' .config
+          grep -q '^CONFIG_PACKAGE_luci-i18n-vantage-zh-cn=y$' .config
+          grep -q '^CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn=y$' .config
+          ! grep -q '^CONFIG_PACKAGE_luci-theme-argon=y$' .config
+
+      - name: Check honk kernel options and signing keys early
+        working-directory: ponwrt
+        run: |
+          set -euo pipefail
+          test -r files/etc/apk/keys/daeuniverse.pem && test -s files/etc/apk/keys/daeuniverse.pem
+          test -r files/etc/apk/keys/vantage-signing.pem && test -s files/etc/apk/keys/vantage-signing.pem
+          grep -q '^CONFIG_PACKAGE_luci-lib-daeuniverse=y$' .config
+          grep -q '^CONFIG_PACKAGE_luci-app-honk=y$' .config
+          grep -q '^CONFIG_PACKAGE_luci-i18n-daeuniverse-zh-cn=y$' .config
+          grep -q '^CONFIG_KERNEL_DEBUG_INFO_BTF=y$' .config
+          grep -q '^CONFIG_PACKAGE_vmlinux-btf-builtin=y$' .config
+          if grep -q '^CONFIG_PACKAGE_vmlinux-btf=y$' .config; then
+            echo 'External BTF must not be selected with the built-in BTF provider' >&2
+            exit 1
+          fi
+          ! grep -q '^CONFIG_KERNEL_DEBUG_INFO_REDUCED=y$' .config
+
+      - name: Check ccache options early
+        working-directory: ponwrt
+        run: |
+          set -euo pipefail
+          grep -q '^CONFIG_DEVEL=y$' .config
+          grep -q '^CONFIG_CCACHE=y$' .config
+
+      - name: Download sources
+        working-directory: ponwrt
+        run: make download -j"$(nproc)" HONK_VERSION="${HONK_VERSION:-}" HONK_GIT_TAG="${HONK_GIT_TAG:-}"
+
+      - name: Cache Cargo registry
+        if: steps.honk-bin-cache-check.outputs.reuse != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/registry/cache
+          key: ponwrt-cargo-${{ runner.os }}-${{ hashFiles('ponwrt/feeds/daeuniverse/honk/src/Cargo.lock') || env.HONK_REVISION }}
+          restore-keys: |
+            ponwrt-cargo-${{ runner.os }}-
+
+      - name: Cache ccache
+        uses: actions/cache@v6
+        with:
+          path: ponwrt/.ccache
+          key: ponwrt-ccache-${{ matrix.target }}-${{ env.PONWRT_REVISION }}-${{ hashFiles('configs/ponwrt-fork.config') }}
+          restore-keys: |
+            ponwrt-ccache-${{ matrix.target }}-${{ env.PONWRT_REVISION }}-
+            ponwrt-ccache-${{ matrix.target }}-
+
+      - name: Cache host tools and toolchain
+        id: toolchain-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ponwrt/staging_dir/host
+            ponwrt/staging_dir/toolchain-*
+          key: ponwrt-toolchain-${{ matrix.target }}-${{ env.PONWRT_REVISION }}-${{ steps.userspace.outputs.tree || 'stock' }}-${{ hashFiles(format('ponwrt/configs/{0}.config', matrix.target), 'ponwrt/configs/release.config', 'configs/ponwrt-fork.config') }}
+
+      - name: Restore host tools and toolchain timestamps
+        if: steps.toolchain-cache.outputs.cache-hit == 'true'
+        working-directory: ponwrt
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          host_stamps=(staging_dir/host/stamp/.tools_compile_*)
+          tc_stamps=(staging_dir/toolchain-*/stamp/.toolchain_compile)
+          gcc_stamps=(staging_dir/toolchain-*/stamp/.gcc_final_installed)
+          if [ "${#host_stamps[@]}" -gt 0 ] && [ "${#tc_stamps[@]}" -gt 0 ] && [ "${#gcc_stamps[@]}" -gt 0 ]; then
+            touch staging_dir/host/.prepared staging_dir/toolchain-*/info.mk "${gcc_stamps[@]}"
+            sleep 1
+            touch "${host_stamps[@]}" "${tc_stamps[@]}"
+            mkdir -p bin build_dir/host/stamp
+            target_dir_name="$(make --no-print-directory OPENWRT_BUILD=1 TOPDIR="$PWD" INCLUDE_DIR="$PWD/include" -f rules.mk --eval='__print_target_dir: ; @printf "%s\n" "$(TARGET_DIR_NAME)"' __print_target_dir)"
+            if [ -n "$target_dir_name" ]; then
+              mkdir -p "staging_dir/${target_dir_name}/bin" \
+                       "staging_dir/${target_dir_name}/lib" \
+                       "staging_dir/${target_dir_name}/stamp" \
+                       "staging_dir/${target_dir_name}/usr/include" \
+                       "staging_dir/${target_dir_name}/usr/lib" \
+                       "build_dir/${target_dir_name}/stamp"
+              touch "staging_dir/${target_dir_name}/.prepared"
+            fi
+            echo "Restored cached host tools and toolchain (${target_dir_name}); compile stamps refreshed."
+          else
+            echo "::warning::Cached toolchain archive is missing expected compile stamps; rebuilding tools and toolchain."
+          fi
+
+      - name: Build ${{ matrix.target }}
+        working-directory: ponwrt
+        env:
+          CCACHE_COMPILERCHECK: string:${{ env.PONWRT_REVISION }}
+          CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
+          CCACHE_MAXSIZE: 2G
+          HONK_CACHE_BIN: ${{ github.workspace }}/ponwrt/.honk-cache/honk-core
+        run: |
+          if ! make -j"$(nproc)" HONK_VERSION="${HONK_VERSION:-}" HONK_GIT_TAG="${HONK_GIT_TAG:-}"; then
+            echo "::warning::Parallel build failed. Retrying serially with verbose diagnostics."
+            make -j1 V=s HONK_VERSION="${HONK_VERSION:-}" HONK_GIT_TAG="${HONK_GIT_TAG:-}"
+          fi
+          if [ -x staging_dir/host/bin/ccache ]; then
+            CCACHE_DIR="$PWD/.ccache" staging_dir/host/bin/ccache -s
+          fi
+
+      - name: Verify synced versions and PON packages
+        if: env.IMMORTALWRT_REVISION != ''
+        working-directory: ponwrt
+        run: python3 "$GITHUB_WORKSPACE/scripts/sync-base.py" verify "bin/targets/airoha/${{ matrix.target }}"
+
+      - name: Verify theme package
+        working-directory: ponwrt
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          manifests=(bin/targets/airoha/${{ matrix.target }}/*.manifest)
+          if [ "${#manifests[@]}" -ne 1 ] || [ ! -f "${manifests[0]}" ]; then
+            echo "Expected exactly 1 manifest for ${{ matrix.target }}, found ${#manifests[@]}" >&2
+            exit 1
+          fi
+          manifest="${manifests[0]}"
+          grep -Eq '^luci-app-vantage ' "$manifest"
+          grep -Eq '^luci-i18n-vantage-zh-cn ' "$manifest"
+          grep -Eq '^luci-theme-vantage ' "$manifest"
+          grep -Eq '^luci-i18n-vantage-theme-zh-cn ' "$manifest"
+          ! grep -Eq '^luci-theme-argon ' "$manifest"
+
+      - name: Verify honk package, signing keys, and kernel BTF
+        working-directory: ponwrt
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          manifests=(bin/targets/airoha/${{ matrix.target }}/*.manifest)
+          if [ "${#manifests[@]}" -ne 1 ] || [ ! -f "${manifests[0]}" ]; then
+            echo "Expected exactly 1 manifest for ${{ matrix.target }}, found ${#manifests[@]}" >&2
+            exit 1
+          fi
+          manifest="${manifests[0]}"
+          grep -Eq '^honk ' "$manifest"
+          grep -Eq '^luci-lib-daeuniverse ' "$manifest"
+          grep -Eq '^luci-app-honk ' "$manifest"
+          grep -Eq '^luci-i18n-daeuniverse-zh-cn ' "$manifest"
+          grep -Eq '^vmlinux-btf-builtin ' "$manifest"
+          test -n "$(find build_dir -type f -path '*/etc/apk/keys/daeuniverse.pem' -size +0c -print -quit)"
+          test -n "$(find build_dir -type f -path '*/etc/apk/keys/vantage-signing.pem' -size +0c -print -quit)"
+          grep -q '^CONFIG_KERNEL_DEBUG_INFO_BTF=y$' "bin/targets/airoha/${{ matrix.target }}/config.buildinfo"
+          test -n "$(find bin/packages -type f \( -name 'honk-*.apk' -o -name 'honk-*.ipk' \) -print -quit)"
+          vmlinux="$(find build_dir -maxdepth 4 -type f -path "*linux-airoha_${{ matrix.target }}/*" \( -name vmlinux.debug -o -name vmlinux.unstripped \) -print -quit)"
+          test -n "$vmlinux"
+          readelf -S "$vmlinux" | grep -q '\.BTF'
+
+      - name: Verify airoha-xpon module autoload parameters
+        working-directory: ponwrt
+        run: |
+          set -euo pipefail
+          if ! grep -rq 'module_param(xgpon_stock_bwmap' feeds/pon_drivers/airoha-xpon/src; then
+            echo 'Upstream airoha-xpon does not define xgpon_stock_bwmap; skipping autoload check.'
+            exit 0
+          fi
+          mapfile -t mod_files < <(find build_dir -path "*linux-airoha_${{ matrix.target }}*/ipkg-*/kmod-airoha-xpon/etc/modules.d/*airoha-xpon*" -type f)
+          if [ "${#mod_files[@]}" -eq 0 ]; then
+            echo 'Expected kmod-airoha-xpon autoload file under build_dir' >&2
+            exit 1
+          fi
+          printf 'Checking airoha-xpon autoload file(s): %s\n' "${mod_files[*]}"
+          if [ "${{ matrix.target }}" = "an7583" ]; then
+            grep -Eq '(^|[[:space:]])xgpon_stock_bwmap=1([[:space:]]|$)' "${mod_files[@]}"
+          else
+            ! grep -Eq '(^|[[:space:]])xgpon_stock_bwmap=' "${mod_files[@]}"
+          fi
+
+      - name: Pack ${{ matrix.target }}
+        working-directory: ponwrt
+        env:
+          RESOLVED_VERSIONS: ${{ needs.versions.outputs.pins }}
+        run: |
+          printf '%s\n' "$RESOLVED_VERSIONS" > "bin/targets/airoha/${{ matrix.target }}/source-versions.json"
+          mkdir -p release
+          tar --zstd -cf "release/ponwrt-${{ matrix.target }}.tar.zst" \
+            -C bin/targets/airoha "${{ matrix.target }}"
+
+      - name: Upload ${{ matrix.target }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ponwrt-${{ matrix.target }}
+          path: ponwrt/release/*.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Create release
+    if: ${{ !inputs.build_only }}
+    needs:
+      - versions
+      - build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download firmware archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ponwrt-*
+          path: release
+          merge-multiple: true
+
+      - name: Create checksums
+        working-directory: release
+        run: sha256sum *.tar.zst > sha256sums
+
+      - name: Generate release notes
+        env:
+          RESOLVED_VERSIONS: ${{ needs.versions.outputs.pins }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - release/notes.md <<'PY'
+          import json
+          import os
+          import sys
+
+          pins = json.loads(os.environ["RESOLVED_VERSIONS"])
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          tag = os.environ["RELEASE_TAG"]
+
+          def link(repo_slug, rev):
+              return f"[`{rev[:12]}`](https://github.com/{repo_slug}/commit/{rev})"
+
+          base = pins['immortalwrt']
+          base_link = link('immortalwrt/immortalwrt', base['revision']) if base else 'Disabled'
+          lines = [
+              f"## PonWrt `{tag}`",
+              "",
+              "| Component | Ref / Version | Commit |",
+              "| --- | --- | --- |",
+              f"| `pbs05/ponwrt` | `{pins['ponwrt']['ref']}` | {link('pbs05/ponwrt', pins['ponwrt']['revision'])} |",
+              f"| ImmortalWrt userspace | PonWrt exclusions applied | {base_link} |" if base else
+              "| ImmortalWrt userspace | PonWrt defaults | Disabled |",
+              f"| `pbs05/openwrt-pon-drivers` | `{pins['pon_drivers']['ref']}` | {link('pbs05/openwrt-pon-drivers', pins['pon_drivers']['revision'])} |",
+              f"| `daeuniverse/honk` | `{pins['honk']['tag']}` (`{pins['honk']['version']}`) | {link('daeuniverse/honk', pins['honk']['revision'])} |",
+              f"| `anothaDev/luci-theme-vantage` | `{pins['vantage']['tag']}` | {link('anothaDev/luci-theme-vantage', pins['vantage']['revision'])} |",
+              f"| `daeuniverse/openwrt-packages` | `main` | {link('daeuniverse/openwrt-packages', pins['feed']['revision'])} |",
+              f"| Assembly repository | `{repo}` | {link(repo, sha)} |",
+              "",
+              "### Build Notes",
+              "- Targets: `airoha/an7581` and `airoha/an7583`.",
+              "- honk uses the upstream package configuration. On fresh installs, traffic goes directly until you configure proxy groups and routing rules. Upgrades may retain your previous configuration.",
+              "- AN7583 defaults to `airoha-xpon` module parameter `xgpon_stock_bwmap=1` (`DBG_BWM_CHK_CTRL=0x00820000`, rollback-capable via `/etc/modules.d/*airoha-xpon*`); AN7581 keeps default `0` and OMCC default remains `0xb0`.",
+              "- Built-in `/etc/init.d/airoha-irq-affinity` (`START=24`) balances QDMA0/QDMA1 IRQs with `packet-steering.uc` on both 2-core AN7583 and 4-core AN7581 (auto-yields if upstream already spreads IRQs).",
+              "- Built-in `/etc/sysctl.d/99-ponwrt-perf.conf` and `/etc/init.d/ponwrt-net-tune` (`START=12`) tune NAPI/TCP parameters and automatically tier TCP/socket buffer (`tcp_rmem`/`tcp_wmem`, `rmem_max`/`wmem_max`) and backlog ceilings by `MemTotal` (256 MB / 512 MB / 1 GB+).",
+              "- Full resolved metadata is embedded in `source-versions.json` inside each target archive.",
+              "",
+          ]
+          with open(sys.argv[1], "w", encoding="utf-8", newline="\n") as fh:
+              fh.write("\n".join(lines))
+          PY
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          tag_ref="refs/tags/$RELEASE_TAG"
+          existing_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" \
+            --jq '.[] | .ref' | { grep -Fx "$tag_ref" || test "$?" -eq 1; })"
+          if [ -z "$existing_ref" ]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="$tag_ref" -f sha="$GITHUB_SHA"
+          fi
+          tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)"
+          if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+            echo "Release tag does not match the built commit" >&2
+            exit 1
+          fi
+
+          args=(
+            "$RELEASE_TAG"
+            release/*.tar.zst
+            release/sha256sums
+            --repo "$GITHUB_REPOSITORY"
+            --verify-tag
+            --title "PonWrt $RELEASE_TAG"
+            --notes-file release/notes.md
+          )
+          if [ "$PRERELEASE" = true ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${args[@]}"
