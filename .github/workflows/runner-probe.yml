@@ -1,0 +1,4 @@
+name: Runner Probe (temporary)
+on:/n  workflow_dispatch:/njobs:/n  probe:/n    runs-on: ubuntu-latest
+    steps:/n      - name: echo
+        run: echo probe-ok
