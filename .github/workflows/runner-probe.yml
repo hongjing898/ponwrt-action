@@ -1,9 +1,0 @@
-name: Runner Probe (temporary)
-on:
-  workflow_dispatch:
-jobs:
-  probe:
-    runs-on: ubuntu-latest
-    steps:
-      - name: echo
-        run: echo probe-ok
